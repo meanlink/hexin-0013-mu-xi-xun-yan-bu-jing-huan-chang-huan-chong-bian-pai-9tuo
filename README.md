@@ -54,6 +54,7 @@ curl -fsS -X POST http://127.0.0.1:18362/auth/login \
 | 按版本提交估算 | `POST /performances/RIVER-26/buffers`，请求体为 `{"revision":1}`，通过 `GET /jobs/{id}` 取回 `result.plan_id` |
 | 查预算与调整单个 cue | `GET /buffers/{plan_id}`、`PATCH /buffers/{plan_id}/allocations/{cue_code}` |
 | 签发、读取及重开 | `POST /buffers/{plan_id}/publish`、`GET /buffers/{plan_id}/running-sheet`、`POST /performances/RIVER-26/reopen` |
+| 试算备选走法、查结果与采纳 | `POST /performances/RIVER-26/route-trials`、`GET /performances/RIVER-26/route-trials`、`GET /route-trials/{trial_id}`、`POST /route-trials/{trial_id}/adopt` |
 
 本地调试可从 `backend/` 用 Python 3.11 虚拟环境安装 `requirements.txt`，从宿主机设置 `DATABASE_URL` 和 `JWT_SECRET`，并提供可访问的 `REDIS_URL`。在同目录启动 `uvicorn main:app` 和 `python -m core.queue_worker` 时使用同一组环境变量。Compose 读取 `GATEWAY_PORT`、`BACKEND_PORT`、`DB_PORT`、`DB_PASSWORD`、`JWT_SECRET`、`SEED_DEMO` 和三个 `DEMO_*_PASSWORD` 变量。
 
@@ -65,6 +66,18 @@ curl -fsS -X POST http://127.0.0.1:18362/auth/login \
 - 预测向上取整，P50 至少比技术停顿多 1 秒，P90 至少等于 P50。初始分配 P90，降配需说明且不能低于 P50。监督签发前，逐段检查场地方窗口并核对换景总预算。
 - 随机种子固定的演示库有 144 条排练计时。相同输入与历史数据按固定查询顺序构成摘要，保存在方案和签发单中。实际巡演需要按场地复测后再采用估算。
 
+## 备选走法试算与采纳
+
+组长想给某段 cue 换个走法（布景片数、换景组人数、单向移行米数、技术停顿四要素）看能省几秒时，先单独试算，不动演出单。
+
+- 试算只登记该段的备选走法，并把提交时的原走法一并快照；请求体为 `{"cue_code":"CUE-03","panels":8,"crew":6,"crossing_m":8,"hold_seconds":10}`，可选 `reason`。同一段可以挂多笔试算，按 `created_at` 倒序列出。
+- worker 用现行 P50/P90 的同一套分位数模型与训练摘要，对“原走法”和“备选走法”各估一次，结果按向上取整、P50 高于技术停顿、P90 不低于 P50 的口径落地；对照给出两段 P50/P90 与 `saved_p50_seconds` / `saved_p90_seconds`（原走法减去备选，正值表示省下的秒数）。试算只读历史、不改 cue 序，也不改演出预算。
+- 估不出时试算标为 `failed` 并带 `failure_reason`：备选越过训练数据的工作量范围、或同类场地计时不足以按时间切分（需 30 条、5 日以上，且切分后至少 24 条训练、6 条留出），都在这里说明卡在哪，演出单照旧。
+- 采纳 `POST /route-trials/{trial_id}/adopt` 走一台事务：以当前场地与全部 cue（含其他段已采纳的新走法）按现行幕序整套重估；先锁演出行，两人同时提交时后办的排在先收下的后面执行，先收下的走法会计入后办的重估。
+- 只需同段原走法仍与试算快照一致才允许采纳；原走法已被改动（快照与当前不符）则退回，提示重新试算，不改任何东西。
+- 重估后每段 P90 都要落在该段场地方窗口（`slot_limit_seconds`）内，且全部 P90 之和不超过换景总预算；任一不满足就整笔退回并说明是哪段窗口或总额，演出单、版本、估算均保持原样。
+- 全部满足才**一次性**切换：写回该段备选走法、演出版本 +1，并生成一份反映新走法的新草案估算；试算记 `adopted` 并留采纳人、原因与草案号，旧草案因版本不符自然无法再签发。重开的演出须先 `reopen` 回到 planning 才能采纳。
+
 ## 目录
 
-`backend/domain/` 提供演出编排、实测归档、建模估算、预算复核和签发模块。领域 SQL 位于 `backend/migrations/`，HTTP 网关配置位于 `gateway/`。场地枚举在 `domain/show_inputs.py` 与 `010_performances.sql`、`020_changeover_samples.sql` 定义，演出状态在 `domain/show_inputs.py` 和 `010_performances.sql`，缓冲单状态在 `domain/plan_inputs.py` 与 `030_buffer_plans.sql`。许可为 MIT，见 [LICENSE](LICENSE)。
+`backend/domain/` 提供演出编排、实测归档、建模估算、预算复核、签发和备选走法试算模块。领域 SQL 位于 `backend/migrations/`（试算表见 `040_route_trials.sql`），HTTP 网关配置位于 `gateway/`。场地枚举在 `domain/show_inputs.py` 与 `010_performances.sql`、`020_changeover_samples.sql` 定义，演出状态在 `domain/show_inputs.py` 和 `010_performances.sql`，缓冲单状态在 `domain/plan_inputs.py` 与 `030_buffer_plans.sql`。许可为 MIT，见 [LICENSE](LICENSE)。
